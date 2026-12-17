@@ -19,7 +19,7 @@ This version uses Parsec services and requires a Parsec account. Use the officia
 On Arch, CachyOS, EndeavourOS, Manjaro and other Arch derivatives, from a terminal in your desktop session, as your normal user:
 
 ```sh
-git clone https://github.com/KuraiKitsune/Open-Parsec-for-Linux.git
+git clone -b 0.1.2-video-fixes https://github.com/KuraiKitsune/Open-Parsec-for-Linux.git
 cd Open-Parsec-for-Linux
 ./install-arch.sh --check
 ./install-arch.sh
