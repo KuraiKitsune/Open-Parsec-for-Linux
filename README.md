@@ -1,5 +1,7 @@
 # Open Parsec for Linux
 
+> **Fork of [cottarts/Open-Parsec-for-Linux](https://github.com/cottarts/Open-Parsec-for-Linux)** with video-quality fixes and an Arch installer (release 0.1.2). NVENC hosts no longer break moving windows into blocks, keyframes are no longer starved by a 768 kbit buffer, and the rate controller actually reaches the configured bitrate. See the [0.1.2 changelog](CHANGELOG.md) and the [source diff](docs/0.1.2-source-changes.diff).
+
 An experimental Linux host for Parsec clients, based on [Lowlat](https://github.com/nomi-san/lowlat). Includes a native GTK control panel inspired by [OpenParsec for iPadOS](https://github.com/hugeBlack/OpenParsec).
 
 ## What it does
@@ -12,17 +14,30 @@ An experimental Linux host for Parsec clients, based on [Lowlat](https://github.
 
 This version uses Parsec services and requires a Parsec account. Use the official client for outgoing connections, friends and other computers. PipeWire capture, AV1 and special DING icons are not supported.
 
-## Install
+## Install on Arch-based systems
+
+On Arch, CachyOS, EndeavourOS, Manjaro and other Arch derivatives, from a terminal in your desktop session, as your normal user:
+
+```sh
+git clone https://github.com/KuraiKitsune/Open-Parsec-for-Linux.git
+cd Open-Parsec-for-Linux
+./install-arch.sh --check
+./install-arch.sh
+```
+
+It verifies the newest archive in the repository against `SHA256SUMS` and installs the pacman dependencies. If the control panel's sudo prompts have no `x-terminal-emulator` to open in, it adds a small shim at `/usr/local/bin/x-terminal-emulator` for your terminal. It then runs the archive's normal installer. `./install-arch.sh --uninstall` removes it again.
+
+## Install on Ubuntu
 
 The guided installer targets **Ubuntu 24.04–26.x on x86_64**, with a graphical session and systemd. GPU drivers must already provide Vulkan and a supported hardware encoder. This is experimental: the installer accepts these Ubuntu versions, but that does not establish compatibility with every GPU or desktop combination.
 
-1. Download the [0.1.1 archive](https://github.com/cottarts/Open-Parsec-for-Linux/releases/download/v0.1.1/open-parsec-0.1.1-linux-x86_64.tar.gz) and [SHA256SUMS](SHA256SUMS) into the same directory.
+1. Download the [0.1.2 archive](https://github.com/KuraiKitsune/Open-Parsec-for-Linux/releases/download/v0.1.2/open-parsec-0.1.2-linux-x86_64.tar.gz) and [SHA256SUMS](SHA256SUMS) into the same directory.
 2. Verify, extract and check the platform:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf open-parsec-0.1.1-linux-x86_64.tar.gz
-cd open-parsec-0.1.1
+tar -xzf open-parsec-0.1.2-linux-x86_64.tar.gz
+cd open-parsec-0.1.2
 ./install.sh --check
 ```
 
@@ -36,7 +51,7 @@ See [installation and troubleshooting](docs/INSTALL.md) before installation, and
 
 Closing the interface keeps its indicator active. Quitting the interface leaves the host service running. Use the launcher or the indicator's **Show Open Parsec** action to reopen the window.
 
-**This repository distributes an archive.** The application source, bundled binaries and upstream documentation are inside it; cloning this repository alone does not create an application source checkout. After extracting, run these commands from `open-parsec-0.1.1`:
+**This repository distributes an archive.** The application source, bundled binaries and upstream documentation are inside it; cloning this repository alone does not create an application source checkout. After extracting, run these commands from `open-parsec-0.1.2`:
 
 ```sh
 python3 apps/control/desktop_app.py
@@ -54,7 +69,7 @@ python3 -m unittest discover -s tests
 
 See [contributing](CONTRIBUTING.md) for safe reports and packaging changes.
 
-See [0.1.1 changes and validation](CHANGELOG.md) and [Linux client decoder compatibility](docs/CLIENT-COMPATIBILITY.md).
+See [0.1.2 changes and validation](CHANGELOG.md) and [Linux client decoder compatibility](docs/CLIENT-COMPATIBILITY.md).
 
 ## Licenses
 

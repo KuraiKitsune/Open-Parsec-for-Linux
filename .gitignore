@@ -2,3 +2,6 @@ __pycache__/
 *.py[cod]
 .env
 session.env
+
+# Arch installer working directory
+/build/

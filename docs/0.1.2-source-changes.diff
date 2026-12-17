@@ -1,0 +1,1796 @@
+diff --git a/crates/core/src/congestion.rs b/crates/core/src/congestion.rs
+index 2f82fb0..38f960c 100644
+--- a/crates/core/src/congestion.rs
++++ b/crates/core/src/congestion.rs
+@@ -19,6 +19,9 @@ pub const INCREASE_PERIOD: u32 = 30;
+ pub const DECREASE_PERIOD: u32 = 60;
+ /// Multiplicative decrease.
+ const DECREASE_FACTOR: f64 = 0.7;
++/// The cut that ends the doubling start: back to the rate before the last
++/// doubling, which the path carried.
++const PROBE_DECREASE_FACTOR: f64 = 0.5;
+ /// The gentler decrease [`Controller::ease`] applies. Not the reference's; it
+ /// exists only for a signal the reference has no equivalent of.
+ const EASE_FACTOR: f64 = 0.9;
+@@ -106,13 +109,34 @@ pub struct Controller {
+     increase_ticks: u32,
+     decrease_ticks: u32,
+     step: u32,
+-    /// Set until the first increase, which snaps the rate to the floor rather
+-    /// than creeping up from wherever it started.
+-    reset_pending: bool,
++    /// Doubling rather than adding, until the path first says no or the
++    /// ceiling is reached.
++    probing: bool,
+     total_decreases: u32,
+ }
+ 
+ impl Controller {
++    /// A controller for a path nothing is known about yet.
++    ///
++    /// **It starts at the floor and doubles, until the first congested tick
++    /// or the ceiling.** It used to start at the floor, snap back to it at the
++    /// first increase, and climb only by the additive step -- about one and a
++    /// half megabits a second at sixty frames, so twenty seconds from one
++    /// megabit to thirty, with everything coded in between at a rate that
++    /// turns a 1080p desktop into blocks (measured on the vendor encoder: 25
++    /// dB at one megabit, 52 at thirty). Doubling each increase period reaches
++    /// thirty in two and a half seconds.
++    ///
++    /// **Doubling from the floor rather than starting at the ceiling**,
++    /// because the floor is what keeps the first round trips honest. Started
++    /// at the ceiling, the harness's clean twenty-millisecond path was cut at
++    /// its fortieth millisecond: two hundred fragments were outstanding before
++    /// the first acknowledgement had set a round trip to judge them by. And a
++    /// path that cannot carry the ceiling is found where it gives out, a
++    /// doubling past what it carries, rather than a second of cuts per
++    /// thirty percent above it. Reaching the ceiling or the first cut ends
++    /// the doubling for good, and the additive step takes over, which is the
++    /// reference's climb.
+     pub fn new(level: usize, min_mbps: f64, max_mbps: f64) -> Self {
+         Self {
+             level,
+@@ -123,7 +147,7 @@ impl Controller {
+             increase_ticks: 0,
+             decrease_ticks: 0,
+             step: 1,
+-            reset_pending: true,
++            probing: true,
+             total_decreases: 0,
+         }
+     }
+@@ -133,9 +157,15 @@ impl Controller {
+     /// **The ceiling is not a constant of the session.** It is the configured
+     /// rate divided by the guests sharing the stream, so a guest arriving or
+     /// leaving moves it for everyone. The current rate is pulled down to the
+-    /// new ceiling rather than left above it, and the reset is armed so the
+-    /// next increase snaps to the floor and climbs from there rather than
+-    /// resuming from a rate that no longer applies.
++    /// new ceiling rather than left above it.
++    ///
++    /// **Nothing else moves, and in particular the rate is not sent back to
++    /// the floor.** It used to be: every new ceiling armed a snap to the floor
++    /// at the next increase, so a guest arriving, sound being switched on, an
++    /// encoder being rebuilt, or a person *raising* the bitrate each put the
++    /// stream back at one megabit for the twenty seconds the climb takes. A
++    /// lower ceiling is answered by the clamp, a higher one by the climb, and
++    /// neither says anything about the path that a congested tick would not.
+     pub fn set_bounds(&mut self, min_mbps: f64, max_mbps: f64) {
+         self.min_mbps = min_mbps;
+         self.max_mbps = max_mbps;
+@@ -145,7 +175,6 @@ impl Controller {
+         if self.peak_mbps > max_mbps {
+             self.peak_mbps = max_mbps;
+         }
+-        self.reset_pending = true;
+     }
+ 
+     /// The ceiling currently in force.
+@@ -196,17 +225,29 @@ impl Controller {
+         self.increase_ticks = self.increase_ticks.wrapping_add(1);
+         if self.increase_ticks % INCREASE_PERIOD == 0 {
+             self.decrease_ticks = 0;
+-            if self.reset_pending {
+-                self.current_mbps = self.min_mbps;
+-                self.peak_mbps = self.min_mbps;
+-                self.reset_pending = false;
++            // Held to the ceiling as `set_bounds` holds it: a burst measured
++            // above the ceiling is not a rate the cut below may start from.
++            if measured_mbps > self.peak_mbps {
++                self.peak_mbps = measured_mbps.min(self.max_mbps);
++            }
++            let step = self.step.min(STEP_CAP);
++            let added = self.current_mbps + f64::from(step) * INCREASE_STEP_MBPS;
++            let next = if self.probing {
++                // Never less than the additive step would give, so a floor of
++                // nearly nothing still leaves it.
++                added.max(self.rate_mbps() * 2.0)
+             } else {
+-                if measured_mbps > self.peak_mbps {
+-                    self.peak_mbps = measured_mbps;
+-                }
+-                let step = self.step.min(STEP_CAP);
+-                self.current_mbps += f64::from(step) * INCREASE_STEP_MBPS;
+-                self.step = self.step.saturating_add(STEP_GROWTH);
++                added
++            };
++            // **Held at the ceiling rather than climbing past it.** The rate
++            // was clamped only on the way out, so a clean path went on adding
++            // a step every half second for as long as it stayed clean, and
++            // the cut below, which starts from the rate, would have started
++            // from a figure minutes of clean running above anything coded.
++            self.current_mbps = next.min(self.max_mbps);
++            self.step = self.step.saturating_add(STEP_GROWTH);
++            if self.current_mbps >= self.max_mbps {
++                self.probing = false;
+             }
+         }
+         self.rate_mbps()
+@@ -282,8 +323,37 @@ impl Controller {
+         if observed % DECREASE_PERIOD == 0 {
+             self.total_decreases = self.total_decreases.saturating_add(1);
+             self.increase_ticks = 0;
+-            self.peak_mbps *= DECREASE_FACTOR;
+-            self.current_mbps = self.peak_mbps;
++            // **Seven tenths of the measured peak, as the reference cuts --
++            // but of no less than seven tenths of the rate coded.** The peak
++            // is the throughput measured on clean ticks, and this host sends
++            // a picture only when one changes: a still desktop measures about
++            // a megabit on a path carrying thirty, so the reference's cut was
++            // the floor, and one congested moment -- a large keyframe on a
++            // busy wireless link -- cost twenty seconds of climb. Bounded
++            // below by the coded rate, one such tick costs half the rate.
++            //
++            // **Not from the coded rate alone**, because on a path that
++            // cannot carry the coded rate the measured peak is the better
++            // figure: cutting from the coded rate cut that path half as often
++            // again and delivered a fifth less across the harness's capacity
++            // sweep (8 Mibit/s: 3.86 delivered against 5.25). There the peak
++            // is close to the coded rate, so the bound does not bite and the
++            // cut is the reference's. A path that stays congested is still
++            // cut every sixty ticks, to the floor.
++            //
++            // **A cut that ends the doubling halves the coded rate instead**,
++            // back to the last rate the path carried clean, as a sender
++            // leaving slow start does. The doubling that found the limit
++            // overshot it by up to twice, and the measured peak lags a
++            // doubling: on the harness's eight-megabit cap it still read five
++            // when sixteen was being offered.
++            self.current_mbps = if self.probing {
++                self.rate_mbps() * PROBE_DECREASE_FACTOR
++            } else {
++                self.peak_mbps.max(self.rate_mbps() * DECREASE_FACTOR) * DECREASE_FACTOR
++            };
++            self.peak_mbps = self.current_mbps;
++            self.probing = false;
+         }
+         self.rate_mbps()
+     }
+@@ -415,6 +485,8 @@ mod tests {
+         let mut controller = controller();
+         controller.peak_mbps = 10.0;
+         controller.current_mbps = 10.0;
++        // Past the doubling start, so the cut is the reference's.
++        controller.probing = false;
+         controller.tick(200, 100, 0.0);
+         assert_eq!(controller.total_decreases(), 1);
+         assert!((controller.rate_mbps() - 7.0).abs() < 1e-9);
+@@ -441,26 +513,123 @@ mod tests {
+     #[test]
+     fn increases_wait_a_full_period() {
+         let mut controller = controller();
++        controller.current_mbps = 10.0;
+         for _ in 0..INCREASE_PERIOD - 1 {
+             controller.tick(10, 0, 5.0);
+         }
+-        assert!(controller.reset_pending, "acted before the period elapsed");
++        assert!(
++            (controller.rate_mbps() - 10.0).abs() < 1e-9,
++            "acted before the period elapsed"
++        );
+         controller.tick(10, 0, 5.0);
+-        assert!(!controller.reset_pending);
++        assert!(controller.rate_mbps() > 10.0);
+     }
+ 
++    /// **A new controller doubles to the ceiling**: two and a half seconds
++    /// at sixty frames, where the additive climb took twenty.
+     #[test]
+-    fn the_first_increase_snaps_to_the_floor_then_creeps() {
+-        let mut controller = Controller::new(DEFAULT_LEVEL, 2.0, 100.0);
+-        controller.current_mbps = 50.0;
++    fn a_new_controller_doubles_to_its_ceiling() {
++        let mut controller = Controller::new(DEFAULT_LEVEL, 1.0, 30.0);
++        assert!((controller.rate_mbps() - 1.0).abs() < 1e-9);
++        let mut rates = std::vec::Vec::new();
++        for _ in 0..6 {
++            for _ in 0..INCREASE_PERIOD {
++                controller.tick(10, 0, 0.5);
++            }
++            rates.push(controller.rate_mbps());
++        }
++        assert_eq!(rates, [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]);
++    }
++
++    /// **The first cut ends the doubling for good**: after it the climb is
++    /// the reference's additive step, so a path that gave out is approached
++    /// again slowly rather than overshot every half second.
++    #[test]
++    fn the_first_cut_ends_the_doubling() {
++        let mut controller = Controller::new(DEFAULT_LEVEL, 1.0, 30.0);
++        for _ in 0..INCREASE_PERIOD * 3 {
++            controller.tick(10, 0, 0.5);
++        }
++        assert!((controller.rate_mbps() - 8.0).abs() < 1e-9);
++        controller.tick(200, 100, 0.5);
++        assert!(
++            (controller.rate_mbps() - 4.0).abs() < 1e-9,
++            "the cut that ended the doubling went to {}, not back to the last clean rate",
++            controller.rate_mbps()
++        );
+         for _ in 0..INCREASE_PERIOD {
+-            controller.tick(10, 0, 0.0);
++            controller.tick(10, 0, 0.5);
+         }
+-        assert!((controller.rate_mbps() - 2.0).abs() < 1e-9, "did not snap");
++        let after = controller.rate_mbps();
++        assert!(
++            after > 4.0 && after < 5.0,
++            "the climb after a cut was {after}, not an additive step"
++        );
++    }
++
++    /// **Below the ceiling it still creeps, and stops there.**
++    #[test]
++    fn below_the_ceiling_it_creeps_and_stops_at_it() {
++        let mut controller = Controller::new(DEFAULT_LEVEL, 2.0, 30.0);
++        controller.current_mbps = 2.0;
+         for _ in 0..INCREASE_PERIOD {
+             controller.tick(10, 0, 0.0);
+         }
+-        assert!(controller.rate_mbps() > 2.0, "did not creep back up");
++        assert!(controller.rate_mbps() > 2.0, "did not creep up");
++        for _ in 0..INCREASE_PERIOD * 1000 {
++            controller.tick(10, 0, 0.0);
++        }
++        assert!(
++            controller.current_mbps <= 30.0,
++            "the rate went on climbing past the ceiling to {}",
++            controller.current_mbps
++        );
++    }
++
++    /// **A new ceiling moves the bounds and nothing else.** A lower one pulls
++    /// the rate down to it; a higher one is climbed to. Neither sends the
++    /// rate to the floor, which is what raising the bitrate used to do.
++    #[test]
++    fn a_new_ceiling_does_not_send_the_rate_to_the_floor() {
++        let mut controller = Controller::new(DEFAULT_LEVEL, 1.0, 30.0);
++        controller.current_mbps = 30.0;
++        controller.probing = false;
++        controller.set_bounds(1.0, 50.0);
++        for _ in 0..INCREASE_PERIOD {
++            controller.tick(10, 0, 0.5);
++        }
++        assert!(
++            controller.rate_mbps() > 30.0,
++            "a raised ceiling lowered the rate to {}",
++            controller.rate_mbps()
++        );
++        controller.set_bounds(1.0, 15.0);
++        assert!((controller.rate_mbps() - 15.0).abs() < 1e-9);
++        for _ in 0..INCREASE_PERIOD {
++            controller.tick(10, 0, 0.5);
++        }
++        assert!((controller.rate_mbps() - 15.0).abs() < 1e-9);
++    }
++
++    /// **A cut is the reference's where the measured peak is close to the
++    /// rate coded, and half the rate where it is far below it.** A still
++    /// desktop sends little, so a low measurement does not make one congested
++    /// tick a fall to the floor; a burst measured above the ceiling counts as
++    /// the ceiling, so it does not make a cut that cuts nothing.
++    #[test]
++    fn a_cut_is_bounded_below_by_the_rate_coded() {
++        for (measured, expected) in [(0.5, 14.7), (14.0, 14.7), (25.0, 17.5), (400.0, 21.0)] {
++            let mut controller = Controller::new(DEFAULT_LEVEL, 1.0, 30.0);
++            for _ in 0..INCREASE_PERIOD * 8 {
++                controller.tick(10, 0, measured);
++            }
++            controller.tick(200, 100, measured);
++            assert!(
++                (controller.rate_mbps() - expected).abs() < 1e-9,
++                "a cut from 30 with {measured} measured went to {}, not {expected}",
++                controller.rate_mbps()
++            );
++        }
+     }
+ 
+     #[test]
+@@ -485,7 +654,8 @@ mod tests {
+         controller.tick(200, 100, 0.0);
+         // The increase counter was cleared, so one more clean tick must not
+         // trigger an increase.
++        let cut = controller.rate_mbps();
+         controller.tick(10, 0, 1.0);
+-        assert!(controller.reset_pending);
++        assert!((controller.rate_mbps() - cut).abs() < 1e-9);
+     }
+ }
+diff --git a/crates/encode/examples/quality-probe.rs b/crates/encode/examples/quality-probe.rs
+new file mode 100644
+index 0000000..6c5ea63
+--- /dev/null
++++ b/crates/encode/examples/quality-probe.rs
+@@ -0,0 +1,394 @@
++//! Encode a real clip through the shipped rate control and say what each
++//! picture cost, so picture quality can be measured rather than argued.
++//!
++//!   LOWLAT_SOURCE=/path/clip.nv12 LOWLAT_BACKEND=nvenc LOWLAT_CODEC=h265 \
++//!     LOWLAT_BPS=30000000 quality-probe /path/out
++//!
++//! Writes `out.264` or `out.265` and `out.csv` (one row per picture: index,
++//! bytes, keyframe, and the quantiser where the backend reports one). Then:
++//!
++//!   ffmpeg -i out.265 -f rawvideo -s 1920x1080 -pix_fmt nv12 -i clip.nv12 \
++//!     -lavfi "[0:v][1:v]psnr=stats_file=psnr.log" -f null -
++//!
++//! **The synthetic source cannot answer this question.** It is a bar on a flat
++//! field, which codes to a few hundred bytes whatever the rate control is
++//! told, so a cap that crushes every real refresh is invisible through it.
++//! The clip is raw NV12 at the size given, limited range, as capture hands it
++//! over; the rate control is frame-counted, so nothing here needs pacing.
++//!
++//! `LOWLAT_BACKEND=vulkan` takes the clip as raw RGBA instead, because that
++//! backend is fed by the capture side's own conversion shader and never sees
++//! NV12 bytes; `LOWLAT_VULKAN_NODE` names the display node it opens
++//! (`/dev/dri/card1`). Compare its output against an NV12 rendering of the
++//! same clip, and expect a ceiling of a few tens of dB from the two
++//! conversions disagreeing in rounding; differences between runs are what
++//! it measures.
++//!
++//! Knobs, all optional: `LOWLAT_W`, `LOWLAT_H` (1920x1080), `LOWLAT_FPS` (60),
++//! `LOWLAT_QUALITY` (`latency`, `balanced`, `highest`), `LOWLAT_VAAPI_NODE`
++//! (`/dev/dri/renderD128`), `LOWLAT_FRAMES` (the whole clip), and
++//! `LOWLAT_KEY_EVERY` (force a refresh every that many pictures, the way the
++//! delivery gate asks for one after a loss), and `LOWLAT_RECONFIGURE_EVERY`
++//! (reconfigure to the same rate every that many pictures, the way the
++//! congestion controller's ramp does twice a second, so a reconfigure that
++//! disturbs the rate control shows up as a difference against a run without).
++
++use std::ffi::CString;
++use std::io::Write;
++
++use lowlat_encode::{Encoder, Poll, Quality, nvenc, vaapi};
++
++fn env<T: core::str::FromStr>(name: &str, default: T) -> T {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(default)
++}
++
++struct Clip {
++    bytes: Vec<u8>,
++    width: u32,
++    height: u32,
++}
++
++impl Clip {
++    fn frame_bytes(&self) -> usize {
++        self.width as usize * self.height as usize * 3 / 2
++    }
++
++    fn len(&self) -> usize {
++        self.bytes.len() / self.frame_bytes()
++    }
++
++    fn frame(&self, index: usize) -> lowlat_capture::Frame<'_> {
++        let at = (index % self.len()) * self.frame_bytes();
++        let luma = self.width as usize * self.height as usize;
++        lowlat_capture::Frame {
++            width: self.width,
++            height: self.height,
++            luma: lowlat_capture::Plane {
++                bytes: &self.bytes[at..at + luma],
++                stride: self.width as usize,
++            },
++            chroma: lowlat_capture::Plane {
++                bytes: &self.bytes[at + luma..at + self.frame_bytes()],
++                stride: self.width as usize,
++            },
++            captured_at: lowlat_common::clock::Time::now(),
++            index: index as u64,
++        }
++    }
++}
++
++/// One generic loop for every backend, writing the stream and the table.
++///
++/// `qp` asks the encoder for the quantiser of the picture just collected,
++/// where the backend has one to give.
++#[allow(
++    clippy::too_many_arguments,
++    reason = "a probe's one loop, called from two places"
++)]
++fn run<E: Encoder>(
++    encoder: &mut E,
++    clip: &Clip,
++    frames: usize,
++    key_every: usize,
++    bps: u32,
++    stream: &mut impl Write,
++    table: &mut impl Write,
++    qp: impl Fn(&E) -> Option<u32>,
++) {
++    const DEPTH: usize = 2;
++    let reconfigure_every: usize = env("LOWLAT_RECONFIGURE_EVERY", 0);
++    let (mut submitted, mut collected) = (0usize, 0usize);
++    let mut unit = Vec::new();
++    let mut total = 0usize;
++    let mut largest = 0usize;
++    writeln!(table, "index,bytes,keyframe,qp").unwrap();
++    while collected < frames {
++        if submitted < frames && submitted - collected < DEPTH {
++            let force = submitted == 0 || (key_every > 0 && submitted % key_every == 0);
++            encoder
++                .submit(&clip.frame(submitted), force)
++                .expect("submit");
++            submitted += 1;
++            if reconfigure_every > 0 && submitted % reconfigure_every == 0 {
++                encoder.reconfigure(bps).expect("reconfigure");
++            }
++        }
++        let keyframe = match encoder.poll().expect("poll") {
++            Poll::Ready {
++                bitstream,
++                keyframe,
++            } => {
++                unit.clear();
++                unit.extend_from_slice(bitstream);
++                keyframe
++            }
++            Poll::Pending => {
++                std::hint::spin_loop();
++                continue;
++            }
++        };
++        stream.write_all(&unit).unwrap();
++        let qp = qp(encoder).map_or(String::new(), |q| q.to_string());
++        writeln!(
++            table,
++            "{collected},{},{},{qp}",
++            unit.len(),
++            u8::from(keyframe)
++        )
++        .unwrap();
++        total += unit.len();
++        largest = largest.max(unit.len());
++        collected += 1;
++    }
++    println!(
++        "{frames} pictures, {total} bytes, mean {} bytes, largest {largest}",
++        total / frames.max(1)
++    );
++}
++
++fn main() {
++    let stem = std::env::args()
++        .nth(1)
++        .unwrap_or_else(|| "/tmp/quality".into());
++    let width: u32 = env("LOWLAT_W", 1920);
++    let height: u32 = env("LOWLAT_H", 1080);
++    let fps: u32 = env("LOWLAT_FPS", 60);
++    let bps: u32 = env("LOWLAT_BPS", 30_000_000);
++    let key_every: usize = env("LOWLAT_KEY_EVERY", 0);
++    let hevc = std::env::var("LOWLAT_CODEC").is_ok_and(|c| c == "h265" || c == "hevc");
++    let backend = std::env::var("LOWLAT_BACKEND").unwrap_or_else(|_| "nvenc".into());
++    let quality = match std::env::var("LOWLAT_QUALITY").as_deref() {
++        Ok("balanced") => Quality::Balanced,
++        Ok("highest" | "quality") => Quality::Highest,
++        _ => Quality::LowestLatency,
++    };
++    let source = std::env::var("LOWLAT_SOURCE").expect("LOWLAT_SOURCE names a raw NV12 clip");
++    let clip = Clip {
++        bytes: std::fs::read(source).expect("source clip"),
++        width,
++        height,
++    };
++    let frames: usize = env(
++        "LOWLAT_FRAMES",
++        if backend == "vulkan" {
++            clip.bytes.len() / (width as usize * height as usize * 4)
++        } else {
++            clip.len()
++        },
++    );
++
++    let ext = if hevc { "265" } else { "264" };
++    let mut stream =
++        std::io::BufWriter::new(std::fs::File::create(format!("{stem}.{ext}")).expect("stream"));
++    let mut table =
++        std::io::BufWriter::new(std::fs::File::create(format!("{stem}.csv")).expect("table"));
++    println!(
++        "{backend} {} {width}x{height}@{fps} {bps} bps {quality:?}",
++        if hevc { "h265" } else { "h264" }
++    );
++
++    match backend.as_str() {
++        "nvenc" => {
++            let cuda = lowlat_encode::cuda::Cuda::load().expect("compute runtime");
++            let device = cuda.any_device().expect("a device");
++            let context = cuda.retain_primary(&device).expect("context");
++            let api = nvenc::Api::load().expect("encoder runtime");
++            let session = api.open_session(context).expect("session");
++            let mut encoder = session
++                .initialize(
++                    &cuda,
++                    nvenc::Config {
++                        codec: if hevc {
++                            nvenc::Codec::H265
++                        } else {
++                            nvenc::Codec::H264
++                        },
++                        width,
++                        height,
++                        fps,
++                        bitrate_bps: bps,
++                        min_qp: quality.min_qp(),
++                        chroma: nvenc::Chroma::default(),
++                        depth: nvenc::Depth::Eight,
++                    },
++                )
++                .expect("initialize");
++            encoder.set_quality_setting(quality);
++            // Through the trait, the way the host's rate loop reaches it, so
++            // the reconfigure path is the one measured from here on.
++            Encoder::reconfigure(&mut encoder, bps).expect("reconfigure");
++            run(
++                &mut encoder,
++                &clip,
++                frames,
++                key_every,
++                bps,
++                &mut stream,
++                &mut table,
++                |e| e.last_lock().map(|r| r.frame_avg_qp),
++            );
++        }
++        "vaapi" => {
++            let node = std::env::var("LOWLAT_VAAPI_NODE").unwrap_or("/dev/dri/renderD128".into());
++            let va = vaapi::Vaapi::load().expect("no open-stack runtime");
++            let display = va.open(&CString::new(node).unwrap()).expect("render node");
++            let codec = if hevc {
++                vaapi::Codec::H265
++            } else {
++                vaapi::Codec::H264
++            };
++            let caps = display.caps_at(codec, false).expect("caps");
++            let context = display
++                .create_context(caps, width, height, 4)
++                .expect("context");
++            let params = if hevc {
++                vaapi::Params::H265(lowlat_encode::h265::Params {
++                    width,
++                    height,
++                    fps,
++                    level_idc: 123,
++                    log2_max_poc_lsb_minus4: 4,
++                    max_num_ref_frames: 1,
++                    transform_depth: lowlat_encode::h265::TRANSFORM_HIERARCHY_DEPTH,
++                    bit_depth_minus8: 0,
++                    chroma_444: false,
++                })
++            } else {
++                vaapi::Params::H264(lowlat_encode::h264::Params {
++                    width,
++                    height,
++                    fps,
++                    level_idc: 42,
++                    log2_max_frame_num_minus4: 4,
++                    log2_max_poc_lsb_minus4: 4,
++                    max_num_ref_frames: 1,
++                })
++            };
++            let mut encoder = context.encoder(params, bps).expect("encoder");
++            encoder.set_quality_setting(quality);
++            println!(
++                "device offers {} effort level(s), asking for {}",
++                caps.quality_range,
++                encoder.quality()
++            );
++            run(
++                &mut encoder,
++                &clip,
++                frames,
++                key_every,
++                bps,
++                &mut stream,
++                &mut table,
++                |_| None,
++            );
++        }
++        "vulkan" => run_vulkan(
++            &clip.bytes,
++            width,
++            height,
++            fps,
++            bps,
++            hevc,
++            quality,
++            key_every,
++            &mut stream,
++            &mut table,
++        ),
++        other => panic!("no backend called {other}"),
++    }
++    stream.flush().unwrap();
++    table.flush().unwrap();
++    println!("wrote {stem}.{ext} and {stem}.csv");
++}
++
++/// The third backend, whose pictures are written on the device by the capture
++/// side's conversion. The clip is RGBA, uploaded and converted per picture,
++/// which is the path a captured frame takes.
++#[allow(
++    clippy::too_many_arguments,
++    reason = "a probe's one branch, lifted out of main for legibility"
++)]
++fn run_vulkan(
++    rgba: &[u8],
++    width: u32,
++    height: u32,
++    fps: u32,
++    bps: u32,
++    hevc: bool,
++    quality: Quality,
++    key_every: usize,
++    stream: &mut impl Write,
++    table: &mut impl Write,
++) {
++    use lowlat_capture::convert::Converter;
++    use lowlat_capture::vulkan::Device as Capture;
++    use lowlat_encode::vulkan;
++
++    let node = std::env::var("LOWLAT_VULKAN_NODE").unwrap_or("/dev/dri/card1".into());
++    let capture = Capture::for_display_and_encode(std::path::Path::new(&node)).expect("device");
++    let (queue, family) = capture.encode_queue().expect("an encode queue");
++    let device = vulkan::Device::shared(capture.clone(), queue, family).expect("encoder device");
++    let codec = if hevc {
++        vulkan::Codec::H265
++    } else {
++        vulkan::Codec::H264
++    };
++    let caps = device.caps(codec).expect("caps");
++    assert!(
++        caps.shared_picture,
++        "this device needs a copy between conversion and encode"
++    );
++    let mut encoder = device
++        .encoder(&caps, width, height, bps, fps, 2)
++        .expect("encoder");
++    encoder.set_quality_setting(quality);
++    let mut converter = Converter::new(&capture).expect("converter");
++    let frame_bytes = width as usize * height as usize * 4;
++    let frames = rgba.len() / frame_bytes;
++    let (mut total, mut largest) = (0usize, 0usize);
++    writeln!(table, "index,bytes,keyframe,qp").unwrap();
++    for at in 0..frames {
++        let pixels = &rgba[at * frame_bytes..(at + 1) * frame_bytes];
++        let source = capture.upload_rgba(width, height, pixels).expect("upload");
++        let slot = at % 2;
++        let (Some(planes), Some(image)) = (encoder.planes(slot), encoder.source(slot)) else {
++            panic!("the encoder lends no planes");
++        };
++        let target = lowlat_capture::convert::TargetRef {
++            luma_image: image,
++            chroma_image: image,
++            cr_image: image,
++            planes: [planes[0], planes[1], ash::vk::ImageView::null()],
++            final_layout: ash::vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
++            kind: lowlat_capture::convert::Layout::SemiPlanar420,
++            depth: lowlat_capture::convert::Depth::Eight,
++        };
++        converter
++            .run(&capture, &source, &target, false)
++            .expect("convert");
++        let force = at == 0 || (key_every > 0 && at % key_every == 0);
++        encoder.submit_written(slot, force).expect("submit");
++        encoder.wait().expect("wait");
++        match encoder.poll().expect("poll") {
++            Poll::Ready {
++                bitstream,
++                keyframe,
++            } => {
++                stream.write_all(bitstream).unwrap();
++                writeln!(table, "{at},{},{},", bitstream.len(), u8::from(keyframe)).unwrap();
++                total += bitstream.len();
++                largest = largest.max(bitstream.len());
++            }
++            Poll::Pending => panic!("picture {at} finished and reported nothing"),
++        }
++        capture.release(source);
++    }
++    converter.destroy(&capture);
++    println!(
++        "{frames} pictures, {total} bytes, mean {} bytes, largest {largest}",
++        total / frames.max(1)
++    );
++}
+diff --git a/crates/encode/src/nvenc.rs b/crates/encode/src/nvenc.rs
+index 87a1b01..15fd735 100644
+--- a/crates/encode/src/nvenc.rs
++++ b/crates/encode/src/nvenc.rs
+@@ -192,24 +192,18 @@ impl Api {
+ #[cfg(test)]
+ mod tests {
+ 
+-    /// **The buffer is 3.1 frames, bounded, not one frame.**
++    /// **The buffer is 3.1 frames, not one frame.**
+     ///
+     /// One frame forbids any frame from exceeding its own budget, which is
+     /// what quantises a scene change until it fits.
+     #[test]
+-    fn the_video_buffer_is_three_point_one_frames_until_it_is_capped() {
++    fn the_video_buffer_is_three_point_one_frames() {
+         // 10 Mbps at 60 fps: 166_666 bits a frame, times 3.1.
+         assert_eq!(super::vbv_bits(10_000_000, 60), 516_664);
+         // Doubling the frame rate halves the frame and halves the buffer.
+         assert_eq!(super::vbv_bits(10_000_000, 120), 258_332);
+-        // **The cap binds above roughly fifteen megabits at sixty frames**, and
+-        // the buffer stops growing with the rate.
+-        assert_eq!(super::vbv_bits(30_000_000, 60), super::VBV_MAX_BITS);
+         // A zero frame rate divides by one rather than panicking.
+-        assert_eq!(
+-            super::vbv_bits(1_000_000, 0),
+-            super::VBV_MAX_BITS.min(3_100_000)
+-        );
++        assert_eq!(super::vbv_bits(1_000_000, 0), 3_100_000);
+         // And it is strictly more than the one frame this used to be.
+         for (bps, fps) in [(4_900_000u32, 120u32), (10_000_000, 60), (2_000_000, 30)] {
+             assert!(
+@@ -218,6 +212,51 @@ mod tests {
+             );
+         }
+     }
++
++    /// **A higher bitrate buys a larger buffer, all the way up the range a
++    /// person can set.**
++    ///
++    /// The buffer used to stop at 768 kbit, which it reached at about fifteen
++    /// megabits at sixty frames. Every setting above that coded an identical
++    /// 96 KB refresh and an identically capped scene change, so raising the
++    /// bitrate changed nothing on exactly the pictures where artifacts show.
++    #[test]
++    fn the_video_buffer_grows_with_the_rate_past_the_old_ceiling() {
++        // 30 Mbps at 60 fps: 500_000 bits a frame, times 3.1 -- double what
++        // the old ceiling allowed.
++        assert_eq!(super::vbv_bits(30_000_000, 60), 1_550_000);
++        assert!(super::vbv_bits(30_000_000, 60) > 768_000);
++        // Strictly increasing with the rate across every setting a person
++        // would plausibly use, at the common frame rates.
++        for fps in [30u32, 60, 120, 144] {
++            let mut previous = 0;
++            for mbps in (5u32..=150).step_by(5) {
++                let bits = super::vbv_bits(mbps * 1_000_000, fps);
++                assert!(
++                    bits > previous,
++                    "{mbps} Mbit/s at {fps} fps gets no more buffer than the rate below it"
++                );
++                // And it is always the multiple, which is what makes it a
++                // bound on delay in frame intervals rather than in bits.
++                let per_frame = u64::from(mbps * 1_000_000 / fps);
++                assert_eq!(u64::from(bits), per_frame * 31 / 10);
++                previous = bits;
++            }
++        }
++    }
++
++    /// **The sanity ceiling exists and stays out of the way.** It keeps a
++    /// frame under what the delivery path can carry, and it must not bind
++    /// anywhere a person streams.
++    #[test]
++    fn the_sanity_ceiling_binds_only_far_above_any_streaming_rate() {
++        assert_eq!(super::vbv_bits(u32::MAX, 1), super::VBV_MAX_BITS);
++        assert_eq!(super::vbv_bits(1_000_000_000, 60), super::VBV_MAX_BITS);
++        // Two megabytes: well under the roughly 4.7 MB a pool slot holds.
++        const { assert!(super::VBV_MAX_BITS / 8 <= 2_000_000) };
++        // 300 Mbit/s at 60 fps is still the plain multiple.
++        assert!(super::vbv_bits(300_000_000, 60) < super::VBV_MAX_BITS);
++    }
+     use super::*;
+ 
+     /// **The depth is named in three places and the stream is the only proof
+@@ -1066,16 +1105,48 @@ pub struct Encoder<'a> {
+ /// rather than not at all. That argument is sound and the number was still
+ /// wrong: the reference smooths across **3.1** frames and bounds the result
+ /// instead, which buys the scene change its bits without unbounding the delay.
++///
++/// **Re-measured against the alternatives once the bit ceiling was gone**, on
++/// a 1080p60 desktop clip (text, scroll, window switch) and a busier one (a
++/// zooming video window, a cross-fade), HEVC, through `quality-probe`:
++///
++/// - **Two frames** lost on every figure: the refresh at 30 Mbit/s fell from
++///   44.0 to 38.2 dB and the busy clip at 10 Mbit/s from 41.8 to 41.4 dB mean.
++/// - **One frame with the driver's keyframe scale** (`lowDelayKeyFrameScale`,
++///   which it honours *only* at exactly one frame) gives the best refresh --
++///   44.0 to 45.7 dB at 30, 30.6 to 34.7 dB at 10 -- but caps every predicted
++///   picture at one frame, which costs 0.5 dB mean on motion at 10 and 30 and
++///   up to 3 dB at 1 to 3 Mbit/s, where the encoder also undershoots its
++///   target by 10 to 30 percent. The refresh is one picture; the mean is all
++///   of them.
++/// - **Five frames** gains about 0.2 dB at most. 3.1 is the knee.
+ const VBV_FRAME_TENTHS: u32 = 31;
+ 
+-/// The ceiling on that buffer, in bits.
++/// A sanity ceiling on that buffer, in bits: two megabytes.
++///
++/// **It used to be 768 kbit, and that was the over-quantisation users saw.**
++/// A fixed ceiling in bits is not a bound on delay. A frame's time on the wire
++/// is its size over the path's rate, and the encoder runs at the rate the
++/// congestion controller says the path carries, so 3.1 frames of budget is
++/// 3.1 frame intervals of delay at *any* rate -- the multiple is already the
++/// bound. What a bit ceiling does instead is stop the buffer growing with the
++/// rate: at 768 kbit it bound from about fifteen megabits at sixty frames, so
++/// every setting above that coded the same 96 KB refresh and the same capped
++/// scene change, and raising the bitrate bought nothing on exactly the
++/// pictures where artifacts show.
++///
++/// Measured on a 1080p60 desktop clip, HEVC at 30 Mbit/s: the refresh went
++/// from 84.5 KB at quantiser 36 (34.1 dB) to 153.7 KB at quantiser 27
++/// (44.0 dB), and with a refresh forced every half second the worst picture
++/// went from 30.7 dB to 43.0 dB. H.264 moved the same way.
+ ///
+-/// **What keeps the multiple from becoming an unbounded delay.** Above roughly
+-/// fifteen megabits at sixty frames the multiple would exceed this, and the
+-/// buffer stops growing with the rate.
+-const VBV_MAX_BITS: u32 = 768_000;
++/// This one binds only above roughly 310 Mbit/s at sixty frames. It is there
++/// so no setting can ask for a frame the delivery path cannot carry -- a frame
++/// past the pool slot (about 4.7 MB at the top window) is dropped and costs a
++/// refresh -- not to shape the stream.
++const VBV_MAX_BITS: u32 = 16_000_000;
+ 
+-/// `min(768 kbit, one frame's budget x 3.1)`, in bits.
++/// `min(2 MB, one frame's budget x 3.1)`, in bits.
+ ///
+ /// Reference-faithful; see [`VBV_FRAME_TENTHS`]. The initial delay is set to
+ /// the whole buffer, which is what the reference's hundred-percent default
+@@ -1187,6 +1258,16 @@ impl<'a> Session<'a> {
+                 Codec::H264 => {
+                     let h264 = &mut encode_config.encodeCodecConfig.h264Config;
+                     h264.idrPeriod = f::NVENC_INFINITE_GOPLENGTH;
++                    // **One reference picture, the one just before.** The
++                    // preset otherwise lets a predicted picture draw on up to
++                    // four earlier ones. The bitstream is legal either way, but
++                    // a Parsec client shows moving content as broken squares
++                    // when the stream uses more than one (measured: the same
++                    // stream decodes bit-exactly in software, NVDEC and VA-API
++                    // here). One reference is also what every low-latency
++                    // streaming host uses.
++                    h264.maxNumRefFrames = 1;
++                    h264.numRefL0 = f::NV_ENC_NUM_REF_FRAMES_1;
+                     // Parameter sets on every keyframe. A guest that joins
+                     // mid-stream is then decodable from the next keyframe
+                     // alone, with no separate out-of-band step to get wrong.
+@@ -1211,6 +1292,9 @@ impl<'a> Session<'a> {
+                 Codec::H265 => {
+                     let hevc = &mut encode_config.encodeCodecConfig.hevcConfig;
+                     hevc.idrPeriod = f::NVENC_INFINITE_GOPLENGTH;
++                    // One reference picture; see the other codec's note.
++                    hevc.maxNumRefFramesInDPB = 1;
++                    hevc.numRefL0 = f::NV_ENC_NUM_REF_FRAMES_1;
+                     hevc.set_repeatSPSPPS(1);
+                     let vui = &mut hevc.hevcVUIParameters;
+                     vui.videoSignalTypePresentFlag = 1;
+diff --git a/crates/host/examples/refine-probe.rs b/crates/host/examples/refine-probe.rs
+new file mode 100644
+index 0000000..45fbfbc
+--- /dev/null
++++ b/crates/host/examples/refine-probe.rs
+@@ -0,0 +1,193 @@
++//! What the settle actually does to a picture, on the vendor encoder.
++//!
++//!   refine-probe BEFORE.nv12 AFTER.nv12 OUT.h265 [mbit] [schedule]
++//!
++//! Two raw 1920x1080 NV12 pictures: the desktop before a change and after it.
++//! The encoder is configured exactly as the stream configures it
++//! (`lowlat_encode::nvenc`, the quality floor of the default setting), and is
++//! fed whatever sequence of pictures `schedule` describes: the pictures the
++//! loop would submit, in order, with everything it suppresses left out.
++//!
++//! `schedule` is a comma-separated list of steps:
++//!
++//! - `aN` / `bN`: N predicted copies of the before / after picture, which is
++//!   what a change, the settle and the heartbeat submit;
++//! - `A` / `B`: one copy forced as a refresh;
++//! - `rM`: the rate the loop's controller applies moves to M megabits, which
++//!   reaches the encoder as the live reconfigure `tick_rate` performs.
++//!
++//! The default, `A,a59,b1,b15,b1,b1,b1`, is a settled desktop, one change, the
++//! shipped burst after it and three heartbeats.
++//!
++//! Prints one line per picture with which of the two it was, the kind and
++//! quantiser the driver reports, its size and the rate it was coded at, and
++//! writes the elementary stream so each decoded picture can be compared
++//! against the one it was coded from (ffmpeg's `psnr` filter against a raw
++//! reference built from the same before/after column).
++//!
++//! **Needs the vendor driver and nothing else**: no display, no privileges.
++
++use lowlat_common::clock::Time;
++use lowlat_encode::nvenc;
++
++const WIDTH: u32 = 1920;
++const HEIGHT: u32 = 1080;
++
++fn fail(why: &str) -> ! {
++    eprintln!("{why}");
++    std::process::exit(2);
++}
++
++fn frame(bytes: &[u8], index: u64) -> lowlat_capture::Frame<'_> {
++    let luma = (WIDTH * HEIGHT) as usize;
++    lowlat_capture::Frame {
++        width: WIDTH,
++        height: HEIGHT,
++        luma: lowlat_capture::Plane {
++            bytes: &bytes[..luma],
++            stride: WIDTH as usize,
++        },
++        chroma: lowlat_capture::Plane {
++            bytes: &bytes[luma..],
++            stride: WIDTH as usize,
++        },
++        captured_at: Time::now(),
++        index,
++    }
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if args.len() < 3 {
++        fail("usage: refine-probe BEFORE.nv12 AFTER.nv12 OUT.h265 [mbit] [schedule]");
++    }
++    let before = std::fs::read(&args[0]).unwrap_or_else(|e| fail(&format!("{}: {e}", args[0])));
++    let after = std::fs::read(&args[1]).unwrap_or_else(|e| fail(&format!("{}: {e}", args[1])));
++    let want = (WIDTH * HEIGHT * 3 / 2) as usize;
++    if before.len() != want || after.len() != want {
++        fail("both pictures must be 1920x1080 NV12");
++    }
++    let mbit: f64 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(30.0);
++    let codec = match std::env::var("LOWLAT_CODEC").as_deref() {
++        Ok("h264") => nvenc::Codec::H264,
++        _ => nvenc::Codec::H265,
++    };
++
++    let cuda = lowlat_encode::cuda::Cuda::load().unwrap_or_else(|e| fail(&format!("cuda: {e}")));
++    let device = cuda
++        .any_device()
++        .unwrap_or_else(|e| fail(&format!("device: {e}")));
++    let context = cuda
++        .retain_primary(&device)
++        .unwrap_or_else(|e| fail(&format!("context: {e}")));
++    let api = nvenc::Api::load().unwrap_or_else(|e| fail(&format!("nvenc: {e}")));
++    let session = api
++        .open_session(context)
++        .unwrap_or_else(|e| fail(&format!("session: {e:?}")));
++    #[allow(
++        clippy::cast_possible_truncation,
++        clippy::cast_sign_loss,
++        reason = "megabits from the command line"
++    )]
++    let bitrate_bps = (mbit * 1_000_000.0) as u32;
++    let mut encoder = session
++        .initialize(
++            &cuda,
++            nvenc::Config {
++                codec,
++                width: WIDTH,
++                height: HEIGHT,
++                fps: 60,
++                bitrate_bps,
++                min_qp: lowlat_encode::Quality::default().min_qp(),
++                chroma: nvenc::Chroma::Yuv420,
++                depth: nvenc::Depth::Eight,
++            },
++        )
++        .unwrap_or_else(|e| fail(&format!("initialize: {e:?}")));
++
++    let plan = plan(args.get(4).map_or("A,a59,b1,b15,b1,b1,b1", String::as_str));
++    let mut stream = Vec::new();
++    let mut index = 0usize;
++    for step in plan {
++        let (changed, forced) = match step {
++            Step::Picture { after, forced } => (after, forced),
++            Step::Rate(mbit) => {
++                #[allow(
++                    clippy::cast_possible_truncation,
++                    clippy::cast_sign_loss,
++                    reason = "megabits from the command line"
++                )]
++                encoder
++                    .reconfigure((mbit * 1_000_000.0) as u32)
++                    .unwrap_or_else(|e| fail(&format!("reconfigure: {e:?}")));
++                continue;
++            }
++        };
++        let bytes = if changed { &after } else { &before };
++        encoder
++            .submit(&frame(bytes, index as u64), forced)
++            .unwrap_or_else(|e| fail(&format!("submit {index}: {e:?}")));
++        loop {
++            match encoder.poll() {
++                Ok(lowlat_encode::Poll::Ready { bitstream, .. }) => {
++                    stream.extend_from_slice(bitstream);
++                    break;
++                }
++                Ok(lowlat_encode::Poll::Pending) => std::hint::spin_loop(),
++                Err(e) => fail(&format!("poll {index}: {e:?}")),
++            }
++        }
++        let report = encoder
++            .last_lock()
++            .unwrap_or_else(|| fail("no lock report"));
++        println!(
++            "{index:4} {} {:?} qp={} bytes={} mbit={:.2}",
++            if changed { "after " } else { "before" },
++            report.picture,
++            report.frame_avg_qp,
++            report.size,
++            f64::from(encoder.config().bitrate_bps) / 1e6
++        );
++        index += 1;
++    }
++    std::fs::write(&args[2], &stream).unwrap_or_else(|e| fail(&format!("{}: {e}", args[2])));
++}
++
++/// One thing the loop does to the encoder.
++#[derive(Debug, Clone, Copy)]
++enum Step {
++    Picture { after: bool, forced: bool },
++    Rate(f64),
++}
++
++fn plan(schedule: &str) -> Vec<Step> {
++    let mut steps = Vec::new();
++    for step in schedule.split(',') {
++        let (head, tail) = step.split_at(step.len().min(1));
++        match head {
++            "A" | "B" => steps.push(Step::Picture {
++                after: head == "B",
++                forced: true,
++            }),
++            "a" | "b" => {
++                let count = tail
++                    .parse::<usize>()
++                    .unwrap_or_else(|_| fail(&format!("bad step {step}")));
++                steps.extend(std::iter::repeat_n(
++                    Step::Picture {
++                        after: head == "b",
++                        forced: false,
++                    },
++                    count,
++                ));
++            }
++            "r" => steps.push(Step::Rate(
++                tail.parse()
++                    .unwrap_or_else(|_| fail(&format!("bad step {step}"))),
++            )),
++            _ => fail(&format!("unknown step {step}")),
++        }
++    }
++    steps
++}
+diff --git a/crates/host/src/admission.rs b/crates/host/src/admission.rs
+index cafa1aa..7e2e2f2 100644
+--- a/crates/host/src/admission.rs
++++ b/crates/host/src/admission.rs
+@@ -2957,11 +2957,12 @@ fn drive<M: Media>(args: Driven, mut shell: Shell<'_, M>, running: &lowlat_net::
+                 // divides and the codec drops to what every seat can decode.
+                 // Neither is visible from the rate a guest actually used.
+                 let allowed = seat.allowed_mbps();
++                let applied = seat.applied_mbps();
+                 let codec = seat
+                     .colour()
+                     .map_or("none", |(codec, _, _)| crate::stream::codec_name(codec));
+                 lowlat_common::log_info!(
+-                    "guest: attempt={} frames={sent} window={window} stale={stale} allowed={allowed:.1} codec={codec} mbps={measured:.2} delivered={got:.2} nacks={nacks} rtos={rtos} encode_ms={:.2} rx_frag={rx} rx_msg={inbound_messages} rx_dup={} rx_oow={} rx_big={} dg_in={} dg_out={} rej={} srtt={:.1} rtt_min={rtt_min:.1} ack_gap={ack_gap:.0} keys={} btn={} wheel={} motion={} pad={} snd={} snd_drop={} snd_mbps={sound_mbps:.3} mic={} mic_refused={} mic_panicked={}",
++                    "guest: attempt={} frames={sent} window={window} stale={stale} allowed={allowed:.1} rate={applied:.1} codec={codec} mbps={measured:.2} delivered={got:.2} nacks={nacks} rtos={rtos} encode_ms={:.2} rx_frag={rx} rx_msg={inbound_messages} rx_dup={} rx_oow={} rx_big={} dg_in={} dg_out={} rej={} srtt={:.1} rtt_min={rtt_min:.1} ack_gap={ack_gap:.0} keys={} btn={} wheel={} motion={} pad={} snd={} snd_drop={} snd_mbps={sound_mbps:.3} mic={} mic_refused={} mic_panicked={}",
+                     args.attempt_id,
+                     seat.encode_latency_ms(),
+                     rx_drops.duplicate,
+diff --git a/crates/host/src/rate.rs b/crates/host/src/rate.rs
+index a1661fb..6e1fa3b 100644
+--- a/crates/host/src/rate.rs
++++ b/crates/host/src/rate.rs
+@@ -433,4 +433,198 @@ mod tests {
+             guests[0].rate_mbps()
+         );
+     }
++
++    /// The loop's own shape around the controller: a guest seated against a
++    /// configured rate, ticked once a frame at sixty, on a clean path whose
++    /// measured throughput is what a mostly still desktop sends.
++    ///
++    /// **The measured figure is the one from the report that started this**:
++    /// `mbps=0.09..1.10` on a stream suppressing 554 frames in 600. A stream
++    /// that sends a picture only when one changes is limited by the picture,
++    /// not by the path, and its throughput says nothing about what the path
++    /// would carry.
++    struct Seated {
++        budget: Budget,
++        guests: Vec<Controller>,
++        applied: f64,
++    }
++
++    const STILL_DESKTOP: Sample = Sample {
++        window: 2,
++        stale: 0,
++        measured_mbps: 0.5,
++    };
++
++    impl Seated {
++        fn new(configured: f64) -> Self {
++            let mut budget = Budget::new(from_decimal_mbps(configured), from_decimal_mbps(1.0));
++            // As `admit_and_retire` builds it, then rebinds it.
++            let mut guests = vec![Controller::new(
++                lowlat_core::congestion::DEFAULT_LEVEL,
++                1.0,
++                configured,
++            )];
++            budget.rebound(1, &mut guests);
++            Self {
++                budget,
++                guests,
++                applied: 0.0,
++            }
++        }
++
++        /// What the encoder is coded at, in decimal megabits, after `seconds`
++        /// more of `sample`.
++        fn run(&mut self, seconds: f64, sample: Sample) -> f64 {
++            #[allow(
++                clippy::cast_possible_truncation,
++                clippy::cast_sign_loss,
++                reason = "a test duration in frames"
++            )]
++            for _ in 0..(seconds * 60.0) as u32 {
++                if let Some(rate) = self.budget.tick(&mut self.guests, &[sample]) {
++                    self.applied = rate;
++                }
++            }
++            to_decimal_mbps(self.applied)
++        }
++
++        /// The lowest rate the encoder is coded at over `seconds` of `sample`.
++        fn lowest(&mut self, seconds: f64, sample: Sample) -> f64 {
++            let mut lowest = f64::MAX;
++            #[allow(
++                clippy::cast_possible_truncation,
++                clippy::cast_sign_loss,
++                reason = "a test duration in frames"
++            )]
++            for _ in 0..(seconds * 60.0) as u32 {
++                if let Some(rate) = self.budget.tick(&mut self.guests, &[sample]) {
++                    self.applied = rate;
++                }
++                lowest = lowest.min(to_decimal_mbps(self.applied));
++            }
++            lowest
++        }
++    }
++
++    /// **A clean path reaches the configured rate within three seconds.** The
++    /// controller used to open every guest at the one-megabit floor and climb
++    /// about one and a half megabits a second, so a thirty-megabit stream
++    /// spent its first twenty seconds at a rate that codes a 1080p desktop at
++    /// 25 to 30 dB.
++    #[test]
++    fn a_clean_path_reaches_the_configured_rate_within_three_seconds() {
++        let mut seated = Seated::new(30.0);
++        let at = seated.run(3.0, STILL_DESKTOP);
++        assert!(
++            at > 29.0,
++            "a clean path was coded at {at:.2} Mbit/s three seconds in, against 30 configured"
++        );
++    }
++
++    /// **Raising the bitrate never lowers it.** A live change re-bounds the
++    /// controller, and re-bounding used to arm a snap to the floor, so asking
++    /// for more put a thirty-megabit stream back at one megabit for the next
++    /// twenty seconds -- which is why raising the bitrate made nothing better.
++    #[test]
++    fn raising_the_bitrate_never_lowers_the_rate() {
++        let mut seated = Seated::new(30.0);
++        seated.run(30.0, STILL_DESKTOP);
++        seated.budget.reconfigure(
++            from_decimal_mbps(50.0),
++            from_decimal_mbps(1.0),
++            &mut seated.guests,
++        );
++        let lowest = seated.lowest(30.0, STILL_DESKTOP);
++        assert!(
++            lowest > 29.0,
++            "raising the bitrate to 50 dropped the stream to {lowest:.2} Mbit/s"
++        );
++        let at = seated.run(0.0, STILL_DESKTOP);
++        assert!(at > 49.0, "the raise never arrived: {at:.2} Mbit/s");
++    }
++
++    /// **A guest arriving divides the rate; it does not reset it.** The
++    /// stream is coded at the slowest guest's rate, so it follows the
++    /// newcomer's own start for the moment that takes; the guest already
++    /// seated keeps its rate, divided, rather than starting over.
++    #[test]
++    fn a_guest_arriving_halves_the_rate_rather_than_resetting_it() {
++        let mut seated = Seated::new(30.0);
++        seated.run(30.0, STILL_DESKTOP);
++        seated.guests.push(Controller::new(
++            lowlat_core::congestion::DEFAULT_LEVEL,
++            1.0,
++            30.0,
++        ));
++        seated.budget.rebound(2, &mut seated.guests);
++        let mut lowest = f64::MAX;
++        for _ in 0..(3 * 60) {
++            if let Some(rate) = seated
++                .budget
++                .tick(&mut seated.guests, &[STILL_DESKTOP, STILL_DESKTOP])
++            {
++                seated.applied = rate;
++            }
++            lowest = lowest.min(to_decimal_mbps(seated.guests[0].rate_mbps()));
++        }
++        assert!(
++            lowest > 14.0,
++            "a second guest dropped the first one to {lowest:.2} Mbit/s, not to half of 30"
++        );
++        let at = to_decimal_mbps(seated.applied);
++        assert!(
++            at > 14.0,
++            "three seconds after a second guest arrived the stream was at {at:.2} Mbit/s"
++        );
++    }
++
++    /// **One congested moment on a still desktop costs a cut, not the
++    /// stream.** The cut used to land on seven tenths of the measured peak,
++    /// and a desktop that sends only what changes measures about a megabit,
++    /// so a single congested tick put a thirty-megabit stream on the floor.
++    /// The cut is now bounded below by the rate coded: about half of it.
++    #[test]
++    fn one_congested_moment_on_a_still_desktop_is_a_cut_and_not_the_floor() {
++        let mut seated = Seated::new(30.0);
++        seated.run(30.0, STILL_DESKTOP);
++        let congested = Sample {
++            window: 1000,
++            stale: 900,
++            measured_mbps: 0.5,
++        };
++        let after = seated.run(1.0 / 60.0, congested);
++        assert!(
++            (14.0..=22.0).contains(&after),
++            "one congested tick took 30 Mbit/s to {after:.2}, where a cut is to about half"
++        );
++    }
++
++    /// **And a path that stays congested is still backed off to the floor**,
++    /// a cut a second, whatever the measured throughput says. That is the
++    /// response the changes above must not weaken.
++    #[test]
++    fn a_path_that_stays_congested_is_backed_off_to_the_floor() {
++        for measured_mbps in [0.5, 5.0, 40.0] {
++            let mut seated = Seated::new(30.0);
++            seated.run(5.0, STILL_DESKTOP);
++            let congested = Sample {
++                window: 1000,
++                stale: 900,
++                measured_mbps,
++            };
++            let mut at = 30.0;
++            for second in 1..=10 {
++                let next = seated.run(1.0, congested);
++                assert!(
++                    next < at || next <= 1.0 + 1e-6,
++                    "second {second} of congestion did not lower {at:.2} (measured {measured_mbps})"
++                );
++                at = next;
++            }
++            assert!(
++                at <= 1.0 + 1e-6,
++                "ten seconds of congestion left the stream at {at:.2} Mbit/s (measured {measured_mbps})"
++            );
++        }
++    }
+ }
+diff --git a/crates/host/src/stream.rs b/crates/host/src/stream.rs
+index ef344ee..37be863 100644
+--- a/crates/host/src/stream.rs
++++ b/crates/host/src/stream.rs
+@@ -191,7 +191,7 @@ fn must_send(
+     full_fps || changed || refresh || seats_moved || refining || since_forced_ms >= HEARTBEAT_MS
+ }
+ 
+-/// How many pictures are still submitted after one stops changing.
++/// How long pictures are still submitted after one stops changing.
+ ///
+ /// **Suppression had no exit, and that is what made still text soft.** A
+ /// settled picture keeps whatever quality the motion that drew it could
+@@ -204,15 +204,100 @@ fn must_send(
+ /// variable rate against an average far above what a still scene costs, so
+ /// each unchanged frame is cheap, the budget goes unspent, and the quantiser
+ /// walks down. That is why asking for every picture clears the blur, and this
+-/// is the bounded form of the same thing: spend a fixed handful of frames on
+-/// the settle, then stop, rather than a permanent stream or nothing at all.
++/// is the bounded form of the same thing: spend a bounded stretch on the
++/// settle, then stop, rather than a permanent stream or nothing at all.
+ ///
+-/// **A starting figure, to be replaced by a measurement.** A quarter of a
+-/// second at sixty frames is enough for a quantiser to move several steps and
+-/// small enough that a desk left alone costs nothing once the burst is out.
+-/// What it should be is whatever approaches `full_fps`'s picture at a fraction
+-/// of its frames, and the rig reproduces that comparison directly.
+-const REFINE_FRAMES: u32 = 15;
++/// **Time, not a frame count, because at a low rate the settle is short of
++/// bits rather than of frames.** Each re-code can only spend what the rate
++/// allows per frame, so what a settle buys is the rate times its duration, and
++/// a count of frames buys half as much at thirty frames as at sixty. At a high
++/// rate it is the other way round -- the quantiser steps down a couple of
++/// points a frame and is done in about ten -- and a second covers that too.
++///
++/// **Measured, on the vendor encoder** (`examples/refine-probe.rs`, a
++/// 1080p desktop with a text-filled window opened over it, PSNR of the
++/// decoded picture against the source). At thirty megabits the change codes
++/// at 52 dB and the quantiser reaches the floor within ten frames, so the
++/// fifteen this used to be were enough. At the one megabit every session's
++/// controller starts from, and returns to after a cut or a live bitrate
++/// change, the change codes at 29 dB and fifteen frames left it at 39; sixty
++/// reach 51, and the heartbeat alone would take most of a minute to get there.
++/// The settle's frames cost the rate while they are refining and a few hundred
++/// bytes each once they are not, so a desk left alone still costs nothing once
++/// it is out.
++const REFINE_MS: f64 = 1000.0;
++
++/// How far the encoder's rate has to rise before a settled picture is
++/// refined again.
++///
++/// **A settled picture keeps the quality of the rate it settled at.** The
++/// controller opens every session at its floor and climbs over the following
++/// twenty seconds or so, and it returns to the floor after a cut and after a
++/// live bitrate change. A desktop nobody touches during that climb was settled
++/// at one megabit and is then only re-coded by the heartbeat, a step a second,
++/// so it stays soft long after the rate that would clear it has arrived.
++///
++/// Measured with the same probe, a guest joining a still desktop while the
++/// rate climbs from one megabit to thirty: without this the picture was at
++/// 29 dB after two seconds, 34 after five and 44 after eight; with it, 53
++/// after two and 57 (where it ends up either way) after three. It costs
++/// frames only while the rate is climbing, and those that have nothing left
++/// to refine are a few hundred bytes.
++///
++/// **A ratio, so a climb re-arms a bounded number of times**: roughly fifteen
++/// from one megabit to thirty, most of them in the first few seconds.
++const REFINE_RISE: f64 = 1.25;
++
++/// The settle after a change: when it ends, and the rate it was last armed at.
++///
++/// **Two reasons to keep re-coding an unchanged picture, and only two.** The
++/// picture moved recently, so the frame that carried the motion was coded at
++/// that instant's budget; or the encoder's rate rose since the picture last
++/// settled, so a re-code can now buy what the earlier one could not.
++#[derive(Debug)]
++struct Settle {
++    /// Unchanged pictures are re-coded until the loop's clock reaches this.
++    until_ms: f64,
++    /// The rate the encoder was at when the settle was last armed, in the
++    /// controller's mebibits, so a rise is measured against it.
++    rate: f64,
++}
++
++impl Settle {
++    /// Nothing to settle yet, against an encoder opened at `rate`.
++    fn new(rate: f64) -> Self {
++        Self {
++            until_ms: f64::NEG_INFINITY,
++            rate,
++        }
++    }
++
++    /// Whether this picture is a re-code the settle still owes.
++    ///
++    /// **A changed picture is not one**: it is sent for its own reason, and it
++    /// starts the settle over from now.
++    fn refining(&mut self, changed: bool, now_ms: f64) -> bool {
++        if changed {
++            self.until_ms = now_ms + REFINE_MS;
++            return false;
++        }
++        now_ms < self.until_ms
++    }
++
++    /// The controller moved the encoder's rate to `rate`.
++    ///
++    /// **A fall lowers the mark and refines nothing**, so a climb that
++    /// follows a cut is measured from where the cut left it rather than from
++    /// a rate the picture was never coded at.
++    fn rate_moved(&mut self, rate: f64, now_ms: f64) {
++        if rate >= self.rate * REFINE_RISE {
++            self.until_ms = self.until_ms.max(now_ms + REFINE_MS);
++            self.rate = rate;
++        } else if rate < self.rate {
++            self.rate = rate;
++        }
++    }
++}
+ 
+ /// How long a picture may be suppressed before one is sent anyway.
+ ///
+@@ -448,6 +533,14 @@ pub(crate) struct Shared {
+     /// also how it asks for a change; this is the only place the number it
+     /// actually gets is stated.
+     allowed_bits: AtomicU32,
++    /// What the encoder is actually coded at, in decimal megabits, as `f32`
++    /// bits.
++    ///
++    /// **The controller's answer, beside the ceiling it answers under.** The
++    /// two were reported as one figure, `allowed`, and a stream coded at the
++    /// one-megabit floor under a thirty-megabit ceiling read as thirty in
++    /// every log there was.
++    applied_bits: AtomicU32,
+     /// The same for one sound packet, in microseconds.
+     ///
+     /// **One encode serves the whole room here too**, so this is a property of
+@@ -1292,6 +1385,7 @@ impl Stream {
+             encode_us: AtomicU32::new(0),
+             audio_encode_us: AtomicU32::new(0),
+             allowed_bits: AtomicU32::new(0),
++            applied_bits: AtomicU32::new(0),
+             timing: TimingCells::default(),
+             refreshes: RefreshCells::default(),
+             suppressed: AtomicU32::new(0),
+@@ -1765,6 +1859,15 @@ impl SeatHold {
+         ))
+     }
+ 
++    /// What the encoder is coded at, in decimal megabits: the controller's
++    /// answer under [`SeatHold::allowed_mbps`]. Zero before the rate loop has
++    /// ticked once.
++    pub fn applied_mbps(&self) -> f64 {
++        f64::from(f32::from_bits(
++            self.shared.applied_bits.load(Ordering::Relaxed),
++        ))
++    }
++
+     /// What the running encoder codes, or nothing before one exists.
+     pub fn colour(&self) -> Option<(Codec, bool, bool)> {
+         let packed = self.shared.colour.load(Ordering::Acquire);
+@@ -3676,7 +3779,10 @@ fn encode_loop<E: Encoder + FromDevice>(
+     // When a picture was last actually submitted, which is what the heartbeat
+     // measures from. Starts long ago, so the first frame is never suppressed.
+     let mut forced_ms = f64::MIN;
+-    let mut refine_left = 0u32;
++    // **Against the rate the encoder was opened at**, so the controller's first
++    // answer -- its floor -- reads as the fall it is and the climb after it
++    // is measured from there.
++    let mut settle = Settle::new(crate::rate::from_decimal_mbps(config.configured_mbps));
+     let mut suppressed = 0u32;
+     let mut refreshes = Refreshes::default();
+     let mut since_report = 0u32;
+@@ -4121,7 +4227,7 @@ fn encode_loop<E: Encoder + FromDevice>(
+ 
+             // **The tick is the frame.** The controller counts its periods in
+             // ticks, so this belongs here and not on the poll pass.
+-            tick_rate(
++            if let Some(rate) = tick_rate(
+                 shared,
+                 active,
+                 guests,
+@@ -4129,7 +4235,9 @@ fn encode_loop<E: Encoder + FromDevice>(
+                 &mut samples,
+                 &mut budget,
+                 encoder,
+-            );
++            ) {
++                settle.rate_moved(rate, now_ms);
++            }
+ 
+             // **A peer that cannot decode is the only party that knows.** Its
+             // decoder has failed on something the wire delivered intact, and
+@@ -4159,20 +4267,13 @@ fn encode_loop<E: Encoder + FromDevice>(
+             //   the next frame is for, and an arrival has received nothing.
+             // - **the heartbeat is due.** See `HEARTBEAT_MS`: it bounds how
+             //   long any mistake in this reasoning can leave a screen frozen.
+-            // **The settle, not a timer.** A picture that changed re-arms the
+-            // burst; one that did not spends a frame of it. So the frames land
+-            // where the blur is -- just after the motion that drew the picture
+-            // -- and a desk nobody is touching stops costing anything once the
+-            // burst is out.
+-            let refining = if changed {
+-                refine_left = REFINE_FRAMES;
+-                false
+-            } else if refine_left > 0 {
+-                refine_left -= 1;
+-                true
+-            } else {
+-                false
+-            };
++            // **The settle, measured from the motion.** A picture that changed
++            // re-arms it, and so does a rate that rose enough to buy what the
++            // last settle could not (see `Settle`). So the frames land where
++            // the blur is -- just after the motion that drew the picture, or
++            // just after the budget that can clear it arrived -- and a desk
++            // nobody is touching stops costing anything once the settle is out.
++            let refining = settle.refining(changed, now_ms);
+             let send = must_send(
+                 live.full_fps,
+                 changed,
+@@ -4417,6 +4518,9 @@ fn encode_loop<E: Encoder + FromDevice>(
+ 
+ /// One pass of the controller over every guest, and the reconfigure it asks
+ /// for.
++///
++/// Answers the rate the encoder was moved to, in the controller's mebibits,
++/// when it moved; the settle reads it.
+ #[allow(
+     clippy::too_many_arguments,
+     reason = "one call site, lifted out of the loop for legibility alone"
+@@ -4429,7 +4533,7 @@ fn tick_rate<E: Encoder>(
+     samples: &mut Vec<Sample>,
+     budget: &mut Budget,
+     encoder: &mut E,
+-) {
++) -> Option<f64> {
+     samples.clear();
+     for entry in active {
+         let Some(seat) = shared.seats.get(entry.seat) else {
+@@ -4451,7 +4555,8 @@ fn tick_rate<E: Encoder>(
+             guest.mark_skipping();
+         }
+     }
+-    if let Some(rate_mbps) = budget.tick(controllers, samples) {
++    let moved = budget.tick(controllers, samples);
++    if let Some(rate_mbps) = moved {
+         let bps = crate::rate::to_encoder_bps(rate_mbps);
+         // A live change. It reinitialises nothing and forces no refresh, which
+         // is what keeps the stream unbroken across a reconfigure.
+@@ -4464,6 +4569,14 @@ fn tick_rate<E: Encoder>(
+     shared
+         .allowed_bits
+         .store(ceiling_step(budget).to_bits(), Ordering::Relaxed);
++    #[allow(
++        clippy::cast_possible_truncation,
++        reason = "a rate in megabits, reported to a log"
++    )]
++    shared.applied_bits.store(
++        (crate::rate::to_decimal_mbps(budget.applied_mbps()) as f32).to_bits(),
++        Ordering::Relaxed,
++    );
+     // **Published after the tick, so the count includes this pass.** The
+     // controllers are parallel to `active`, and each one belongs to the seat
+     // at the same index.
+@@ -4473,6 +4586,7 @@ fn tick_rate<E: Encoder>(
+                 .store(controller.total_decreases(), Ordering::Relaxed);
+         }
+     }
++    moved
+ }
+ 
+ /// Take a live video change if one was asked for.
+@@ -4712,6 +4826,50 @@ struct Collected {
+     failed: bool,
+ }
+ 
++/// Diagnostic: append every coded picture, exactly as it leaves the encoder,
++/// to the file named by `LOWLAT_STREAM_DUMP` (raw Annex B), plus a
++/// `<path>.idx` line per picture: `bytes keyframe`. Stops at 512 MiB. Off
++/// unless the variable is set; the variable is read once.
++fn stream_dump(bitstream: &[u8], keyframe: bool) {
++    use std::io::Write as _;
++    struct Dump {
++        data: std::fs::File,
++        index: std::fs::File,
++        written: u64,
++    }
++    static DUMP: std::sync::OnceLock<Option<std::sync::Mutex<Dump>>> = std::sync::OnceLock::new();
++    const LIMIT: u64 = 512 << 20;
++    let dump = DUMP.get_or_init(|| {
++        let path = std::env::var_os("LOWLAT_STREAM_DUMP")?;
++        let mut index_path = path.clone();
++        index_path.push(".idx");
++        let open = |p: &std::ffi::OsStr| {
++            std::fs::OpenOptions::new()
++                .create(true)
++                .append(true)
++                .open(p)
++                .map_err(|e| lowlat_common::log_error!("stream: dump {}: {e}", p.to_string_lossy()))
++                .ok()
++        };
++        let data = open(&path)?;
++        let index = open(&index_path)?;
++        lowlat_common::log_info!("stream: dumping coded pictures to {}", path.to_string_lossy());
++        Some(std::sync::Mutex::new(Dump {
++            data,
++            index,
++            written: 0,
++        }))
++    });
++    let Some(dump) = dump else { return };
++    let Ok(mut dump) = dump.lock() else { return };
++    if dump.written >= LIMIT {
++        return;
++    }
++    dump.written += bitstream.len() as u64;
++    let _ = dump.data.write_all(bitstream);
++    let _ = writeln!(dump.index, "{} {}", bitstream.len(), u8::from(keyframe));
++}
++
+ /// Take whatever the encoder has finished, and deliver each picture.
+ ///
+ /// Returns whether a keyframe was asked for. **Never waits.** A picture that
+@@ -4756,6 +4914,7 @@ fn collect<E: Encoder>(
+                 keyframe,
+             }) => {
+                 let len = bitstream.len();
++                stream_dump(bitstream, keyframe);
+                 let collected_at = lowlat_common::clock::Time::now();
+                 // The oldest picture in the encoder is the one that came back.
+                 let (captured_at, submitted_at) = in_flight
+@@ -5104,6 +5263,7 @@ mod tests {
+                 encode_us: AtomicU32::new(0),
+                 audio_encode_us: AtomicU32::new(0),
+                 allowed_bits: AtomicU32::new(0),
++                applied_bits: AtomicU32::new(0),
+                 timing: TimingCells::default(),
+                 refreshes: RefreshCells::default(),
+                 suppressed: AtomicU32::new(0),
+@@ -5180,6 +5340,7 @@ mod tests {
+             encode_us: AtomicU32::new(0),
+             audio_encode_us: AtomicU32::new(0),
+             allowed_bits: AtomicU32::new(0),
++            applied_bits: AtomicU32::new(0),
+             timing: TimingCells::default(),
+             refreshes: RefreshCells::default(),
+             suppressed: AtomicU32::new(0),
+@@ -5515,6 +5676,7 @@ mod tests {
+             encode_us: AtomicU32::new(0),
+             audio_encode_us: AtomicU32::new(0),
+             allowed_bits: AtomicU32::new(0),
++            applied_bits: AtomicU32::new(0),
+             timing: TimingCells::default(),
+             refreshes: RefreshCells::default(),
+             suppressed: AtomicU32::new(0),
+@@ -6851,6 +7013,134 @@ mod tests {
+         );
+     }
+ 
++    /// Re-codes a settle owes over `seconds` of unchanged pictures at `fps`,
++    /// after one change at time zero.
++    fn settled_frames(settle: &mut Settle, fps: u32, seconds: f64) -> usize {
++        let interval = 1000.0 / f64::from(fps);
++        assert!(!settle.refining(true, 0.0), "a change is not a re-code");
++        (1..)
++            .map(|frame| f64::from(frame) * interval)
++            .take_while(|at| *at < seconds * 1000.0)
++            .filter(|at| settle.refining(false, *at))
++            .count()
++    }
++
++    /// **The settle is a second, whatever the frame rate.**
++    ///
++    /// At a low rate the re-codes are short of bits, not of frames, so what a
++    /// settle buys is its duration. Fifteen frames was a quarter of a second at
++    /// sixty and left a window opened at the controller's one-megabit floor at
++    /// 39 dB where sixty frames reach 51 (`examples/refine-probe.rs`); at
++    /// thirty frames a second the same count was half a second.
++    #[test]
++    fn a_settle_lasts_a_second_at_any_frame_rate() {
++        for fps in [30u32, 60, 120] {
++            let mut settle = Settle::new(10.0);
++            let owed = settled_frames(&mut settle, fps, 5.0);
++            let second = usize::try_from(fps).expect("a frame rate");
++            assert!(
++                (second - 1..=second).contains(&owed),
++                "{owed} re-codes at {fps} frames a second, where a second of them is {second}"
++            );
++        }
++    }
++
++    /// **A changed picture restarts the settle, it does not extend a spent
++    /// one.** The second after the last motion is what is owed, and a desk
++    /// that stops moving stops costing frames a second later.
++    #[test]
++    fn the_settle_is_measured_from_the_last_change() {
++        let mut settle = Settle::new(10.0);
++        assert!(!settle.refining(true, 0.0));
++        assert!(settle.refining(false, 500.0));
++        assert!(!settle.refining(true, 900.0), "a change is sent as one");
++        assert!(
++            settle.refining(false, 1800.0),
++            "the settle ended a second after the first change, not the last"
++        );
++        assert!(
++            !settle.refining(false, 1900.0 + REFINE_MS),
++            "a still desk kept costing frames after the settle was out"
++        );
++    }
++
++    /// **A rate that rises refines a settled picture again.**
++    ///
++    /// The controller starts every session at its floor and climbs, so a
++    /// desktop a guest joins and then leaves alone was settled at one
++    /// megabit. Without a second settle the heartbeat is all that re-codes
++    /// it, a step a second, and the picture stays soft long after the rate
++    /// that would clear it has arrived: measured, 34 dB five seconds in where
++    /// re-arming on the climb reaches 57 within three.
++    #[test]
++    fn a_rate_that_rises_refines_a_settled_picture_again() {
++        // Opened at thirty and moved to the floor by the controller's first
++        // answer: a fall, which refines nothing.
++        let mut settle = Settle::new(30.0);
++        assert!(!settle.refining(true, 0.0));
++        settle.rate_moved(1.0, 0.0);
++        let spent = 5000.0;
++        assert!(
++            !settle.refining(false, spent),
++            "the first settle never ended"
++        );
++
++        // A step too small to buy anything visible leaves the desk alone.
++        settle.rate_moved(1.15, spent);
++        assert!(
++            !settle.refining(false, spent + 10.0),
++            "a rise of fifteen percent re-armed the settle"
++        );
++        // One that is enough re-arms it, measured from the rate it settled
++        // at rather than from the last small step.
++        settle.rate_moved(1.3, spent + 500.0);
++        assert!(
++            settle.refining(false, spent + 510.0),
++            "the picture settled at the floor was not refined when the rate rose"
++        );
++        assert!(!settle.refining(false, spent + 600.0 + REFINE_MS));
++
++        // A cut lowers the mark, so the climb after it is measured from
++        // where it left the rate and not from the rate before it.
++        settle.rate_moved(0.9, 20_000.0);
++        assert!(
++            !settle.refining(false, 20_010.0),
++            "a cut re-armed the settle"
++        );
++        settle.rate_moved(1.2, 20_500.0);
++        assert!(
++            settle.refining(false, 20_510.0),
++            "the climb after a cut was measured from the rate before it"
++        );
++    }
++
++    /// **A climb from the floor to a typical ceiling re-arms a bounded number
++    /// of times**, so the cost of refining on a rise ends when the climb does.
++    #[test]
++    fn a_whole_climb_re_arms_a_handful_of_times() {
++        let mut settle = Settle::new(1.0);
++        let mut armed = 0;
++        let mut rate = 1.0;
++        let mut at = 0.0;
++        while rate < 30.0 {
++            rate += 0.75;
++            at += 500.0;
++            let mark = settle.rate;
++            settle.rate_moved(rate, at);
++            if settle.rate > mark {
++                armed += 1;
++            }
++        }
++        assert!(
++            (5..=20).contains(&armed),
++            "a climb from one to thirty re-armed {armed} times"
++        );
++        assert!(
++            !settle.refining(false, at + REFINE_MS),
++            "the settle outlived the climb"
++        );
++    }
++
+     /// **A finished picture is collected within a poll, not within a frame.**
+     ///
+     /// The loop only polls the encoder while it holds something, and the flag
